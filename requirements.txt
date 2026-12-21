@@ -1,0 +1,9 @@
+# Core dependencies (Phase 1 foundation; features implemented in later phases)
+python-telegram-bot==21.10
+firebase-admin==6.6.0
+google-genai==1.10.0
+cryptography==44.0.2
+python-dotenv==1.0.1
+
+# Phase 8 webhook transport uses Python's standard library http.server.
+# TLS is terminated by the hosting platform's HTTPS edge (no local cert needed).

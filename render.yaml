@@ -1,0 +1,40 @@
+services:
+  - type: web
+    name: report-manager
+    runtime: python
+    plan: free
+    region: singapore
+    branch: main
+    buildCommand: "python -m pip install --upgrade pip && python -m pip install -r requirements.txt"
+    startCommand: "python app.py"
+    healthCheckPath: /healthz
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.0
+      - key: BOT_MODE
+        value: webhook
+      - key: WEBHOOK_PATH
+        value: /telegram/webhook
+      - key: HEALTH_PATH
+        value: /healthz
+      - key: WEBHOOK_LISTEN
+        value: 0.0.0.0
+      # PORT is injected automatically by Render. Do not set it here.
+      # Set these as Render Secret Environment Variables in the dashboard.
+      # Never commit their values.
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: OWNER_TELEGRAM_ID
+        sync: false
+      - key: TELEGRAM_WEBHOOK_SECRET
+        sync: false
+      - key: WEBHOOK_URL
+        sync: false
+      - key: FIREBASE_SERVICE_ACCOUNT
+        sync: false
+      - key: ENCRYPTION_KEY
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GEMINI_MODEL
+        sync: false
