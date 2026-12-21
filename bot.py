@@ -62,7 +62,7 @@ from reports import (
     generate_weekly_ai_report_text,
     generate_weekly_report_text,
 )
-from gemini import GeminiError, get_user_safe_error_message
+from gemini import GeminiError, get_user_safe_error_message, safe_debug_diagnostics
 from search import (
     MAX_SEARCH_RESULTS,
     SearchRequestError,
@@ -827,7 +827,19 @@ async def report_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         await _reply(update, str(exc))
         return
     except GeminiError as exc:
-        logger.warning("Failed to generate AI report summary (safe_type=%s).", type(exc).__name__)
+        diagnostics = safe_debug_diagnostics(exc)
+        logger.warning(
+            "Failed to generate AI report summary "
+            "(safe_type=%s, category=%s, exc_class=%s, http_status=%s, "
+            "api_status=%s, retry_after=%s, timeout=%s).",
+            type(exc).__name__,
+            diagnostics["category"],
+            diagnostics["exception_class"],
+            diagnostics["http_status"],
+            diagnostics["api_status"],
+            diagnostics["retry_after"],
+            diagnostics["is_timeout"],
+        )
         await _reply(update, get_user_safe_error_message(exc))
         return
     except (ConfigError, DatabaseError, DatabaseOperationError) as exc:

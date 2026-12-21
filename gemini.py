@@ -12,6 +12,7 @@ It does not access Telegram and does not read/write Firestore.
 from __future__ import annotations
 
 import logging
+import re
 from typing import Any, Iterable, Mapping
 
 from google import genai
@@ -28,10 +29,89 @@ MAX_ACTIVITY_CHARS = 500
 MAX_PROMPT_CHARS = 20000
 MAX_OUTPUT_CHARS = 3500
 REQUEST_TIMEOUT_SECONDS = 30
+# google-genai HttpOptions.timeout is in milliseconds; httpx expects seconds.
+REQUEST_TIMEOUT_MS = REQUEST_TIMEOUT_SECONDS * 1000
+
+_DIAGNOSTIC_KEYS = frozenset(
+    {"category", "exception_class", "http_status", "api_status", "retry_after", "is_timeout"}
+)
+_SAFE_STATUS_RE = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")
+_SAFE_CLASS_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.]{0,63}$")
+_SAFE_RETRY_SECONDS_RE = re.compile(r"^(\d+(?:\.\d+)?)\s*(?:s|sec|secs|seconds)?$", re.IGNORECASE)
+_SAFE_HTTP_DATE_RE = re.compile(
+    r"^[A-Za-z]{3}, \d{2} [A-Za-z]{3} \d{4} \d{2}:\d{2}:\d{2} GMT$"
+)
+
+
+def _safe_status(value: Any) -> str | None:
+    text = str(value).strip() if value is not None else ""
+    if text and _SAFE_STATUS_RE.fullmatch(text):
+        return text
+    return None
+
+
+def _safe_exception_class(value: Any) -> str | None:
+    text = str(value).strip() if value is not None else ""
+    if text and _SAFE_CLASS_RE.fullmatch(text):
+        return text
+    return None
+
+
+def _safe_http_status(value: Any) -> int | None:
+    try:
+        status = int(value)
+    except (TypeError, ValueError):
+        return None
+    return status if 100 <= status <= 599 else None
+
+
+def _safe_retry_after(value: Any) -> str | None:
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text or len(text) > 64:
+        return None
+    match = _SAFE_RETRY_SECONDS_RE.fullmatch(text)
+    if match:
+        seconds = float(match.group(1))
+        if 0 <= seconds <= 3600:
+            return f"{seconds:g}s"
+    if _SAFE_HTTP_DATE_RE.fullmatch(text):
+        return "http-date"
+    # Presence is useful for diagnosis without echoing an unusual header value.
+    return "present"
+
+
+def _safe_diagnostics_map(diagnostics: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Whitelist diagnostic fields; never copy raw messages or headers."""
+
+    cleaned: dict[str, Any] = {}
+    for key, value in (diagnostics or {}).items():
+        if key not in _DIAGNOSTIC_KEYS:
+            continue
+        if key == "api_status" or key == "category":
+            safe = _safe_status(value) if key == "api_status" else _safe_exception_class(value)
+        elif key == "exception_class":
+            safe = _safe_exception_class(value)
+        elif key == "http_status":
+            safe = _safe_http_status(value)
+        elif key == "retry_after":
+            safe = _safe_retry_after(value)
+        elif key == "is_timeout":
+            safe = bool(value) if isinstance(value, bool) else None
+        else:
+            safe = None
+        if safe is not None:
+            cleaned[key] = safe
+    return cleaned
 
 
 class GeminiError(RuntimeError):
     """Base safe error for Gemini operations."""
+
+    def __init__(self, message: str, *, diagnostics: Mapping[str, Any] | None = None) -> None:
+        super().__init__(message)
+        self.diagnostics = _safe_diagnostics_map(diagnostics)
 
 
 class GeminiConfigError(GeminiError):
@@ -39,7 +119,39 @@ class GeminiConfigError(GeminiError):
 
 
 class GeminiUnavailableError(GeminiError):
-    """Raised when Gemini is unavailable or the request fails safely."""
+    """Base class for safe Gemini request failures with typed diagnostics."""
+
+
+class GeminiAuthenticationError(GeminiUnavailableError):
+    """Raised when the Gemini API rejects authentication (e.g. 401)."""
+
+
+class GeminiPermissionError(GeminiUnavailableError):
+    """Raised when the Gemini API denies access (e.g. 403)."""
+
+
+class GeminiModelNotFoundError(GeminiUnavailableError):
+    """Raised when the configured model is not found (e.g. 404)."""
+
+
+class GeminiRequestError(GeminiUnavailableError):
+    """Raised when the Gemini API rejects the request (e.g. 400)."""
+
+
+class GeminiServiceError(GeminiUnavailableError):
+    """Raised for Gemini server-side failures (5xx / UNAVAILABLE)."""
+
+
+class GeminiNetworkError(GeminiUnavailableError):
+    """Raised when the Gemini endpoint cannot be reached."""
+
+
+class GeminiTimeoutError(GeminiUnavailableError):
+    """Raised when the Gemini request times out."""
+
+
+class GeminiInternalError(GeminiUnavailableError):
+    """Raised for unexpected local failures after the SDK call."""
 
 
 class GeminiRateLimitError(GeminiError):
@@ -48,6 +160,35 @@ class GeminiRateLimitError(GeminiError):
 
 class GeminiResponseError(GeminiError):
     """Raised when Gemini returns an invalid/unsafe/empty response."""
+
+
+def safe_debug_diagnostics(exc: BaseException) -> dict[str, Any]:
+    """Return only whitelisted, log-safe diagnostic fields for an exception."""
+
+    if isinstance(exc, GeminiError):
+        diagnostics = dict(exc.diagnostics)
+        category = diagnostics.get("category", "gemini_error")
+    else:
+        diagnostics = {}
+        category = "unexpected"
+    cleaned = _safe_diagnostics_map(
+        {
+            "category": category,
+            "exception_class": diagnostics.get("exception_class", type(exc).__name__),
+            "http_status": diagnostics.get("http_status"),
+            "api_status": diagnostics.get("api_status"),
+            "retry_after": diagnostics.get("retry_after"),
+            "is_timeout": diagnostics.get("is_timeout", False),
+        }
+    )
+    return {
+        "category": cleaned.get("category", category),
+        "exception_class": cleaned.get("exception_class", type(exc).__name__),
+        "http_status": cleaned.get("http_status"),
+        "api_status": cleaned.get("api_status"),
+        "retry_after": cleaned.get("retry_after"),
+        "is_timeout": cleaned.get("is_timeout", False),
+    }
 
 
 def _safe_error_message(exc: Exception) -> str:
@@ -59,6 +200,22 @@ def _safe_error_message(exc: Exception) -> str:
         return "Gemini configuration is invalid. Please check your local .env Gemini settings."
     if isinstance(exc, GeminiRateLimitError):
         return "Gemini is temporarily rate-limited or quota-limited. Please try again later."
+    if isinstance(exc, GeminiAuthenticationError):
+        return "Gemini API authentication failed. Please check the Gemini API key in the bot configuration."
+    if isinstance(exc, GeminiPermissionError):
+        return "Gemini API permission was denied. Please check API access for the configured key."
+    if isinstance(exc, GeminiModelNotFoundError):
+        return "The configured Gemini model is unavailable. Please check GEMINI_MODEL."
+    if isinstance(exc, GeminiRequestError):
+        return "Gemini rejected the request. Please try again or check the model settings."
+    if isinstance(exc, GeminiTimeoutError):
+        return "Gemini request timed out. Please try again later."
+    if isinstance(exc, GeminiNetworkError):
+        return "Gemini could not be reached. Please try again later."
+    if isinstance(exc, GeminiServiceError):
+        return "Gemini is temporarily unavailable. Please try again later."
+    if isinstance(exc, GeminiInternalError):
+        return "Gemini request could not be completed. Please try again later."
     if isinstance(exc, GeminiUnavailableError):
         return "Gemini is currently unavailable. Please try again later."
     if isinstance(exc, GeminiResponseError):
@@ -195,6 +352,123 @@ def _validate_summary_text(text: str) -> str:
     return cleaned
 
 
+def _is_timeout_exception(exc: BaseException) -> bool:
+    """Detect SDK/httpx timeouts without importing their optional classes."""
+
+    if isinstance(exc, TimeoutError):
+        return True
+    name = type(exc).__name__.lower()
+    if "timeout" in name or "timedout" in name:
+        return True
+    # Only inspected for classification; never logged or returned to the user.
+    text = str(exc).lower()
+    return "timeout" in text or "timed out" in text
+
+
+def _extract_api_status(exc: BaseException) -> str | None:
+    for name in ("status", "api_status"):
+        safe = _safe_status(getattr(exc, name, None))
+        if safe:
+            return safe
+    details = getattr(exc, "details", None)
+    if isinstance(details, dict):
+        error = details.get("error")
+        payload = error if isinstance(error, dict) else details
+        return _safe_status(payload.get("status"))
+    return None
+
+
+def _extract_http_status(exc: BaseException) -> int | None:
+    for name in ("http_status", "code", "status_code"):
+        safe = _safe_http_status(getattr(exc, name, None))
+        if safe:
+            return safe
+    return None
+
+
+def _extract_retry_after(exc: BaseException) -> str | None:
+    response = getattr(exc, "response", None)
+    headers = getattr(response, "headers", None)
+    value: Any = None
+    if hasattr(headers, "get"):
+        value = headers.get("Retry-After") or headers.get("retry-after")
+    if value is None or value == "":
+        details = getattr(exc, "details", None)
+        if isinstance(details, dict):
+            error = details.get("error")
+            payload = error if isinstance(error, dict) else details
+            for item in payload.get("details") or []:
+                if isinstance(item, dict):
+                    value = item.get("retryDelay") or item.get("retry_delay")
+                    if value:
+                        break
+    return _safe_retry_after(value)
+
+
+def _api_category(exc: genai_errors.APIError) -> str:
+    if isinstance(exc, genai_errors.ClientError):
+        return "google_api_client"
+    if isinstance(exc, genai_errors.ServerError):
+        return "google_api_server"
+    return "google_api"
+
+
+def _build_diagnostics(
+    exc: BaseException,
+    *,
+    category: str,
+    http_status: int | None = None,
+    api_status: str | None = None,
+    retry_after: str | None = None,
+    is_timeout: bool = False,
+) -> dict[str, Any]:
+    return _safe_diagnostics_map(
+        {
+            "category": category,
+            "exception_class": type(exc).__name__,
+            "http_status": http_status,
+            "api_status": api_status,
+            "retry_after": retry_after,
+            "is_timeout": is_timeout,
+        }
+    )
+
+
+def _raise_mapped_api_error(exc: genai_errors.APIError) -> None:
+    """Map a Google API error to a distinct safe type with log-only diagnostics."""
+
+    http_status = _extract_http_status(exc)
+    api_status = _extract_api_status(exc)
+    retry_after = _extract_retry_after(exc)
+    api_timeout = api_status == "DEADLINE_EXCEEDED"
+    diagnostics = _build_diagnostics(
+        exc,
+        category=_api_category(exc),
+        http_status=http_status,
+        api_status=api_status,
+        retry_after=retry_after,
+        is_timeout=api_timeout,
+    )
+    # Classify only; raw error text is never logged or sent to Telegram.
+    text = str(exc).lower()
+
+    if http_status == 429 or api_status in {"RESOURCE_EXHAUSTED", "TOO_MANY_REQUESTS"} or "quota" in text or "rate limit" in text:
+        raise GeminiRateLimitError("Gemini rate limit/quota exceeded.", diagnostics=diagnostics) from exc
+    if http_status == 401 or api_status in {"UNAUTHENTICATED", "INVALID_API_KEY"}:
+        raise GeminiAuthenticationError("Gemini authentication failed.", diagnostics=diagnostics) from exc
+    if http_status == 403 or api_status == "PERMISSION_DENIED":
+        raise GeminiPermissionError("Gemini permission denied.", diagnostics=diagnostics) from exc
+    if http_status == 404 or api_status == "NOT_FOUND":
+        raise GeminiModelNotFoundError("Gemini model not found.", diagnostics=diagnostics) from exc
+    if http_status == 400 or api_status in {"INVALID_ARGUMENT", "FAILED_PRECONDITION"}:
+        raise GeminiRequestError("Gemini request rejected.", diagnostics=diagnostics) from exc
+    if api_timeout:
+        raise GeminiTimeoutError("Gemini request timed out.", diagnostics=diagnostics) from exc
+    if (http_status is not None and 500 <= http_status < 600) or _api_category(exc) == "google_api_server":
+        raise GeminiServiceError("Gemini service error.", diagnostics=diagnostics) from exc
+    raise GeminiUnavailableError("Gemini API error.", diagnostics=diagnostics) from exc
+
+
 def summarize_report(
     *,
     report_kind: str,
@@ -209,6 +483,10 @@ def summarize_report(
     Only the minimum necessary report data (dates + activity text) is included
     in the prompt. No credentials or unrelated config are sent.
     """
+    if not isinstance(timeout_seconds, int) or isinstance(timeout_seconds, bool) or timeout_seconds <= 0:
+        raise GeminiConfigError("Gemini timeout setting is invalid.")
+    timeout_ms = timeout_seconds * 1000
+
     try:
         resolved = validate_gemini_config(settings or get_settings())
     except ConfigError as exc:
@@ -220,40 +498,39 @@ def summarize_report(
     api_key = (resolved.gemini_api_key or "").strip()
 
     try:
-        genai_client = client or genai.Client(api_key=api_key)
+        genai_client = client or genai.Client(
+            api_key=api_key,
+            http_options={"timeout": timeout_ms},
+        )
         response = genai_client.models.generate_content(
             model=model,
             contents=prompt,
             config={
                 "temperature": 0.2,
                 "max_output_tokens": 700,
+                # The SDK uses milliseconds; without this the httpx request has
+                # no timeout and can hang for the server's full processing time.
+                "http_options": {"timeout": timeout_ms},
             },
         )
     except GeminiError:
         raise
-    except genai_errors.ClientError as exc:
-        # Do not expose raw API error details (may contain sensitive info).
-        status = getattr(exc, "status_code", None) or getattr(exc, "code", None)
-        name = type(exc).__name__.lower()
-        text = str(exc).lower()
-        if status == 429 or "rate" in name or "quota" in text or "resource_exhausted" in text:
-            raise GeminiRateLimitError("Gemini rate limit/quota exceeded.") from exc
-        if status in (400, 401, 403):
-            # Could be invalid key/model/permission; keep message safe.
-            raise GeminiUnavailableError("Gemini request was rejected.") from exc
-        raise GeminiUnavailableError("Gemini request failed.") from exc
-    except genai_errors.ServerError as exc:
-        raise GeminiUnavailableError("Gemini service error.") from exc
     except genai_errors.APIError as exc:
-        raise GeminiUnavailableError("Gemini API error.") from exc
-    except TimeoutError as exc:
-        raise GeminiUnavailableError("Gemini request timed out.") from exc
+        _raise_mapped_api_error(exc)
+        raise AssertionError("unreachable")  # pragma: no cover
     except Exception as exc:
-        # Includes network/timeouts from underlying clients.
-        msg = str(exc).lower()
-        if "timeout" in msg or "timed out" in msg:
-            raise GeminiUnavailableError("Gemini request timed out.") from exc
-        raise GeminiUnavailableError("Gemini request failed.") from exc
+        is_timeout = _is_timeout_exception(exc)
+        name = type(exc).__name__.lower()
+        network_like = isinstance(exc, OSError) or any(
+            token in name for token in ("connect", "connection", "network", "socket", "remote", "transport", "http")
+        )
+        category = "timeout" if is_timeout else "network" if network_like else "unexpected"
+        diagnostics = _build_diagnostics(exc, category=category, is_timeout=is_timeout)
+        if is_timeout:
+            raise GeminiTimeoutError("Gemini request timed out.", diagnostics=diagnostics) from exc
+        if network_like:
+            raise GeminiNetworkError("Gemini network failure.", diagnostics=diagnostics) from exc
+        raise GeminiInternalError("Gemini request failed.", diagnostics=diagnostics) from exc
 
     text = _extract_response_text(response)
     try:

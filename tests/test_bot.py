@@ -30,7 +30,7 @@ from bot import (
 )
 from config import get_settings
 from database import DatabaseConfigError, DatabaseOperationError
-from gemini import GeminiConfigError
+from gemini import GeminiAuthenticationError, GeminiConfigError
 from backup import BACKUP_FORMAT, BACKUP_VERSION, BackupIntegrityError
 
 
@@ -723,6 +723,36 @@ class BotReportCommandTests(unittest.IsolatedAsyncioTestCase):
              patch("bot.generate_monthly_ai_report_text", side_effect=GeminiResponseError("bad")):
             await report_command(update, context)
         self.assertIn("invalid response", update.effective_message.replies[-1].lower())
+
+    async def test_report_ai_logs_safe_diagnostics_without_sensitive_text(self):
+        update = make_update(user_id=111, chat_type="private")
+        context = make_context(owner_id=111)
+        context.args = ["ai", "daily", "20-12-2026"]
+        error = GeminiAuthenticationError(
+            "raw-sensitive-api-text",
+            diagnostics={
+                "category": "google_api_client",
+                "exception_class": "ClientError",
+                "http_status": 401,
+                "api_status": "UNAUTHENTICATED",
+                "retry_after": None,
+                "is_timeout": False,
+            },
+        )
+        with patch("bot._get_db_settings", return_value=context.application.bot_data["settings"]), \
+             patch("bot.generate_daily_ai_report_text", side_effect=error), \
+             patch("bot.logger.warning") as warning_mock:
+            await report_command(update, context)
+
+        warning_mock.assert_called_once()
+        warning_text = str(warning_mock.call_args)
+        self.assertIn("401", warning_text)
+        self.assertIn("UNAUTHENTICATED", warning_text)
+        self.assertIn("ClientError", warning_text)
+        self.assertNotIn("raw-sensitive-api-text", warning_text)
+        reply = update.effective_message.replies[-1]
+        self.assertIn("authentication", reply.lower())
+        self.assertNotIn("raw-sensitive-api-text", reply)
 
     async def test_normal_report_command_does_not_call_ai_generators(self):
         update = make_update(user_id=111, chat_type="private")
